@@ -8,7 +8,7 @@ import torch
 from pytest import raises
 from torch import tensor
 
-from mean_conc_beta import Beta, LeakyTanh, leaky_tanh
+from mean_conc_beta import Beta, Deterministic, LeakyTanh, leaky_tanh
 from mean_conc_beta.mean_conc_beta import BOUNDS_LOSS_FNS, clamp
 
 param = pytest.mark.parametrize
@@ -66,6 +66,21 @@ def test_perturb_mean():
     assert (unimodal.base_dist.concentration1 >= 1.).all()
     assert (unimodal.base_dist.concentration0 >= 1.).all()
 
+    # apply_unimodal = True at scale = 0 must not double-add the unimodal floor
+
+    assert torch.allclose(conc(beta.perturb_mean(params, scale = 0., apply_unimodal = True)), conc(dist), atol = 1e-5)
+
+    # detach_entropy_mean is forwarded through forward when perturb_mean_scale > 0
+
+    params.grad = None
+    un_detached = beta(params, detach_entropy_mean = False, perturb_mean_scale = 0.2)
+    assert un_detached.detach_entropy_mean is False
+    un_detached.entropy().sum().backward()
+    assert not torch.allclose(params.grad[..., 0], torch.zeros_like(params.grad[..., 0]))
+
+    with raises(AssertionError):
+        beta.perturb_mean(params, scale = -0.1)
+
 # mean is preserved exactly, regardless of concentration
 
 @param('val_range', [(-1., 1.), (0., 1.)])
@@ -109,6 +124,13 @@ def test_squash_fn_boundary_gradient():
         Beta(squash_fn = fn).mean(params).backward()
         assert raw_mean.grad.item() > 1e-4
 
+    # algebraic squash must not overflow x ** 2 in fp16
+    fp16_params = tensor([[300., 0.], [-300., 0.]], dtype = torch.float16, requires_grad = True)
+    fp16_mean = Beta(squash_fn = 'algebraic', upcast_float32 = False).mean(fp16_params)
+    assert fp16_mean.dtype == torch.float16 and fp16_mean[0] > 0.9 and fp16_mean[1] < -0.9
+    fp16_mean.sum().backward()
+    assert torch.isfinite(fp16_params.grad).all()
+
 def test_leaky_tanh():
     fn = LeakyTanh(leak = 0.1)
 
@@ -133,6 +155,11 @@ def test_leaky_tanh():
 
     assert torch.allclose(grad_at(1., 1.), tanh_grad(1.))
     assert torch.allclose(grad_at(1., -1.), -tanh_grad(1.))
+
+    # each Beta gets its own LeakyTanh instance
+
+    assert Beta().squash_fn is not Beta().squash_fn
+    assert 'leak=0.1' in repr(fn)
 
     with raises(AssertionError):
         LeakyTanh(-0.1)
@@ -244,6 +271,9 @@ def test_temperature():
     with raises(AssertionError):
         beta(params, temperature = -1.)
 
+    with raises(AssertionError):
+        beta.to_transformed(params, temperature = 0.)
+
 # temperature = 0 is greedy / deterministic evaluation
 
 def test_temperature_zero():
@@ -282,6 +312,10 @@ def test_temperature_zero():
     assert torch.allclose(beta.mode(params, temperature = 0.), expected_mean)
     assert beta.sample(params, 3, temperature = 0.).shape == (3, 8, 4)
     assert beta.rsample(params, 3, temperature = 0.).shape == (3, 8, 4)
+
+    # sample detaches gradients while rsample keeps them
+    det = Deterministic(params)
+    assert not det.sample().requires_grad and det.rsample().requires_grad
 
     # backward works through rsample
     dist.rsample().sum().backward()
@@ -441,6 +475,9 @@ def test_concentration_clamp():
     with raises(AssertionError):
         Beta(min_conc = -1.)
 
+    with raises(AssertionError):
+        Beta(eps = -1e-5)
+
 # elu(x) + 1 as a positive function, with an identity preclamp
 
 def test_elu_pos_fn():
@@ -457,6 +494,21 @@ def test_elu_pos_fn():
     beta = Beta(pos_fn = 'elu', init_conc = 10., clamp_exp = 2.)
     assert math.isclose(beta.concentration(tensor([4.]), indexed = True).item(), 14., rel_tol = 1e-4)
     assert math.isclose(beta.concentration(tensor([-5.]), indexed = True).item(), 5., rel_tol = 1e-4)
+
+    # negative tail must not cancel to zero, and extreme negative raw conc stays finite
+
+    x = tensor([-20. - beta.raw_init_conc, -200.], requires_grad = True)
+    c = beta.concentration(x, indexed = True)
+    assert math.isclose(c[0].item(), math.exp(-20.), rel_tol = 1e-5)
+    assert (c > 0.).all() and torch.isfinite(c).all()
+    c.sum().backward()
+    assert torch.isfinite(x.grad).all()
+
+    for pos_fn in ('softplus', 'elu'):
+        for unimodal in (True, False):
+            for ab in (False, True):
+                d = Beta(pos_fn = pos_fn, unimodal = unimodal, param_with_alpha_beta = ab)(tensor([[-200., -200.]]))
+                assert torch.isfinite(d.mean).all() and torch.isfinite(d.entropy()).all()
 
 # unimodal can be turned off, and the float shorthand sets the floor
 
@@ -475,6 +527,10 @@ def test_unimodal_flag():
 
     assert math.isclose(added_floor(Beta(unimodal = False)), 0., abs_tol = 1e-5)
     assert math.isclose(added_floor(Beta(unimodal = True, max_unimodal_floor = 20.)), 20., rel_tol = 1e-4)
+
+    for floor in (1.5, -1.):
+        with raises(AssertionError):
+            Beta(max_unimodal_floor = floor)
 
 # entropy regularization should not move the mean
 
@@ -522,14 +578,16 @@ def test_rescale_env_step():
 # bounds must be a (low, high) pair or a (num_actions, 2) stack of pairs
 
 def test_invalid_bounds():
-    with raises(AssertionError):
-        Beta(bounds = 0.)
-
-    with raises(AssertionError):
-        Beta(bounds = (-2., 2., 2.))
-
-    with raises(AssertionError):
-        Beta(bounds = ([-1., 0., -2.], [1., 1., 2.]))
+    for bad in (
+        0.,
+        (),
+        (-2., 2., 2.),
+        (-float('inf'), float('inf')),
+        ([-1., 0., -2.], [1., 1., 2.]),
+        (tensor([-1., 0., -2.]), tensor([1., 1., 2.]))
+    ):
+        with raises(AssertionError):
+            Beta(bounds = bad)
 
 def test_rescale_env_step_gym():
     env = gym.make('Pendulum-v1')
@@ -548,12 +606,18 @@ def test_rescale_env_step_gym():
 @param('bounds', [
     [[-1., 1.], [0., 1.], [-2., 2.]],
     ((-1., 1.), (0., 1.), (-2., 2.)),
-    tensor([[-1., 1.], [0., 1.], [-2., 2.]])
+    tensor([[-1., 1.], [0., 1.], [-2., 2.]]),
+    [tensor([-1., 1.]), tensor([0., 1.]), tensor([-2., 2.])]
 ])
 def test_per_action_bounds(bounds):
     beta = Beta(bounds = bounds)
     assert torch.allclose(beta.low, tensor([-1., 0., -2.]))
     assert torch.allclose(beta.high, tensor([1., 1., 2.]))
+
+    # passing beta.bounds directly preserves per-action bounds
+
+    copy = Beta(bounds = beta.bounds)
+    assert torch.allclose(copy.low, beta.low) and torch.allclose(copy.high, beta.high)
 
     params = torch.randn(8, 3, 2, requires_grad = True)
     dist = beta(params)
@@ -580,19 +644,24 @@ def test_per_action_bounds(bounds):
 
 # kl across separate transforms / mixed precision casts of the same bounds
 
-def test_kl_mixed_precision():
-    beta = Beta()
-    params_p = torch.randn(8, 3, 2).bfloat16()
+@param('upcast_float32', [True, False])
+def test_kl_mixed_precision(upcast_float32):
+    beta = Beta((-0.4, 0.4), upcast_float32 = upcast_float32)
+    params_p = torch.randn(8, 3, 2)
     params_q = torch.randn(8, 3, 2).bfloat16()
 
     kl = beta.kl_divergence(params_p, params_q)
-    assert kl.shape == (8,) and torch.isfinite(kl).all()
+    assert kl.shape == (8,) and torch.isfinite(kl).all() and (kl >= 0.).all()
+
+    with raises(AssertionError):
+        beta.kl_divergence(beta(params_p), Beta((-1., 1.))(params_p))
 
 # two-action bounds as a list or tuple of pairs
 
 @param('bounds', [
     [[-1., 1.], [0., 1.]],
-    ((-1., 1.), (0., 1.))
+    ((-1., 1.), (0., 1.)),
+    [tensor([-1., 1.]), tensor([0., 1.])]
 ])
 def test_two_action_bounds(bounds):
     beta = Beta(bounds = bounds)
@@ -630,6 +699,8 @@ def test_sample_shape_int():
     assert dist.rsample(3).shape == (3, 8, 4)
     assert beta.sample(params, 3).shape == (3, 8, 4)
     assert beta.rsample(params, 3).shape == (3, 8, 4)
+    assert beta.sample(dist, 3).shape == (3, 8, 4)
+    assert beta.rsample(dist, 3).shape == (3, 8, 4)
 
 # regular alpha / beta parameterization - raw params map directly to the two concentrations
 
@@ -771,6 +842,11 @@ def test_to_from_transformed(pos_fn, param_with_alpha_beta):
     assert transformed_dist.entropy().shape == (16,)
     assert transformed_dist.rsample().shape == (16,)
 
+    # mixed scalar and tensor transformed inputs
+
+    assert beta.from_transformed((0.5, conc)).sample().shape == (16,)
+    assert beta.from_transformed((unit_mean, 5.)).sample().shape == (16,)
+
 @param('detach_mean', [True, False])
 def test_from_transformed_inherits_detach_entropy_mean(detach_mean):
     beta = Beta(detach_entropy_mean = detach_mean)
@@ -878,15 +954,19 @@ def test_out_of_bounds_loss():
 
     assert torch.allclose(beta.out_of_bounds_loss(params, sum_action_dim = False), tensor([[past ** 2, 0., past ** 2]]), atol = 1e-5)
 
-    # bounds overridable, backward works
+    # bounds overridable (overshoot still stretches around self.bounds), backward works
 
     assert (beta.out_of_bounds_loss(params, bounds = (-0.5, 0.5)) > beta.out_of_bounds_loss(params)).all()
+    assert torch.allclose(beta.out_of_bounds_loss(tensor([[[0., 0.]]]), bounds = (0., 1.)), torch.zeros(1))
 
     differentiable = tensor([[[10., 0.], [0., 0.]]], requires_grad = True)
     beta.out_of_bounds_loss(differentiable).sum().backward()
     assert torch.isfinite(differentiable.grad).all()
 
-# mse lets go of a mean that is far out, huber keeps pulling, or any callable
+    with raises(AssertionError):
+        Beta(overshoot = -0.1)
+
+# mse squares the overshoot, huber caps the gradient far out, or any callable
 
 def test_out_of_bounds_loss_fns_far_out():
     params = tensor([[[10., 0.]]])
@@ -940,3 +1020,41 @@ def test_target_entropy():
     assert beta(tensor([[100., 0.]])).entropy() < beta.target_entropy < beta(tensor([[0., 0.]])).entropy()
     assert Beta(max_unimodal_floor = 100.).target_entropy < beta.target_entropy < Beta(max_unimodal_floor = 20.).target_entropy
     assert Beta(bounds = [(-1., 1.), (0., 1.)]).target_entropy.shape == (2,)
+
+# upcast_float32 promotes fp16 / bf16 to fp32 by default while leaving fp64 untouched
+
+@param('dtype', [torch.float16, torch.bfloat16])
+def test_upcast_float32(dtype):
+    beta = Beta(bounds = (-0.4, 0.4))
+    params = torch.randn(4, 3, 2, dtype = dtype, requires_grad = True)
+
+    dist = beta(params)
+    actions = dist.rsample()
+    assert actions.dtype == dist.mean.dtype == dist.entropy().dtype == torch.float32
+    assert dist.log_prob(actions.to(dtype)).dtype == torch.float32
+    assert beta.mean(params).dtype == beta(params, temperature = 0.).log_scale.dtype == torch.float32
+    assert beta.perturb_mean(params, scale = 0.1).mean.dtype == torch.float32
+
+    (actions.sum() + dist.entropy().sum()).backward()
+    assert params.grad.dtype == dtype and torch.isfinite(params.grad).all()
+
+    assert beta(torch.randn(4, 3, 2, dtype = torch.float64)).mean.dtype == torch.float64
+
+    raw_beta = Beta(bounds = (-0.4, 0.4), upcast_float32 = False)
+    assert raw_beta(params.detach()).mean.dtype == dtype
+    assert raw_beta(params.detach(), temperature = 0.).log_scale.dtype == dtype
+    assert raw_beta.perturb_mean(params.detach(), scale = 0.1).mean.dtype == dtype
+
+# cross-device ops when module buffers and inputs live on different devices
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason = 'mps not available')
+def test_mps_cross_device():
+    bounds = [(-1., 1.), (0., 1.), (-2., 2.)]
+    beta_cpu = Beta(bounds = bounds)
+    params_mps = torch.randn(4, 3, 2, device = 'mps')
+
+    assert beta_cpu.perturb_mean(params_mps, scale = 0.2).mean.device.type == 'mps'
+    assert beta_cpu.from_transformed((0.5, torch.full((3,), 5., device = 'mps'))).sample().device.type == 'mps'
+
+    step = beta_cpu.to('mps').rescale_env_step(lambda a: a, target_range = [(-2., 2.), (-1., 1.), (-4., 4.)], clip = True)
+    assert step(0.5).device.type == 'mps'

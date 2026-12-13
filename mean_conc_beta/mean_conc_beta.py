@@ -37,26 +37,34 @@ def straight_through(x: Tensor, y: Tensor) -> Tensor:
 def parse_sample_shape(sample_shape) -> Size:
     return Size((sample_shape,) if isinstance(sample_shape, int) else sample_shape)
 
-def beta_entropy(dist: Distribution) -> Tensor:
+def to_like(x, ref: Tensor) -> Tensor:
+    return as_tensor(x, device = ref.device, dtype = ref.dtype)
+
+def beta_entropy(dist: Distribution, detach_mean: bool = False) -> Tensor:
     # H(beta) = -kl(beta || uniform)
     if not isinstance(dist, _Beta):
         return dist.entropy()
 
+    if detach_mean:
+        conc = dist.concentration1 + dist.concentration0
+        dist = to_beta(dist.mean.detach(), conc)
+
     ones = torch.ones_like(dist.concentration1)
-    return -kl_divergence(dist, _Beta(ones, ones))
+    return -kl_divergence(dist, _Beta(ones, ones, validate_args = False))
 
 def clamp_unit_interval(x: Tensor, eps: float | Tensor) -> Tensor:
     # clamp into (0, 1) at representable bounds - 1. - eps rounds back onto 1. in float32 for small eps,
     # leaving a zero beta concentration
     finfo = torch.finfo(x.dtype)
+    max_hi = 1. - finfo.eps / 2
 
     if not is_tensor(eps):
         lo = min(max(float(eps), finfo.tiny), 0.5)
-        hi = min(1. - lo, 1. - finfo.eps / 2)
+        hi = min(1. - lo, max_hi)
         return x.clamp(min = lo, max = hi)
 
-    lo = eps.to(device = x.device, dtype = x.dtype).clamp(min = finfo.tiny, max = 0.5)
-    hi = (1. - lo).clamp(max = 1. - finfo.eps / 2)
+    lo = to_like(eps, x).clamp(min = finfo.tiny, max = 0.5)
+    hi = (1. - lo).clamp(max = max_hi)
     return x.clamp(min = lo, max = hi)
 
 def clamp(x, low, high):
@@ -66,18 +74,23 @@ def clamp(x, low, high):
     if not any(map(is_tensor, (x, low, high))):
         return min(max(x, low), high)
 
-    t = next(t for t in (x, low, high) if is_tensor(t))
-    x, low, high = (as_tensor(v, device = t.device, dtype = t.dtype) for v in (x, low, high))
+    ref = next(t for t in (x, low, high) if is_tensor(t))
+    x, low, high = (to_like(v, ref) for v in (x, low, high))
 
     return x.clamp(min = low, max = high)
 
 # bounds
 
-def parse_bounds(bounds):
-    # parses a (low, high) pair or a stack of per-action pairs into a tuple of lows and highs
+Bounds = namedtuple('Bounds', ['low', 'high'])
 
-    if isinstance(bounds, (tuple, list)) and all(map(is_tensor, bounds)):
-        bounds = torch.stack(bounds, dim = -1)
+def parse_bounds(bounds) -> Bounds:
+    # parses a (low, high) pair or a stack of per-action pairs into a (low, high) tuple
+
+    if isinstance(bounds, Bounds):
+        return bounds
+
+    if isinstance(bounds, (tuple, list)) and len(bounds) > 0 and all(map(is_tensor, bounds)):
+        bounds = torch.stack(bounds, dim = 0)
     else:
         bounds = as_tensor(bounds)
 
@@ -86,9 +99,11 @@ def parse_bounds(bounds):
     if not bounds.is_floating_point():
         bounds = bounds.float()
 
+    assert torch.isfinite(bounds).all(), 'bounds must be finite'
+
     low, high = bounds.unbind(dim = -1)
     assert (low < high).all(), 'lower bounds must be less than upper bounds'
-    return low, high
+    return Bounds(low, high)
 
 # linear rescale
 
@@ -103,13 +118,8 @@ def rescale_from_to(
     from_low, from_high = parse_bounds(from_range)
     to_low, to_high = parse_bounds(to_range)
 
-    if is_tensor(x):
-        device, dtype = x.device, x.dtype
-
-        from_low, from_high, to_low, to_high = [
-            as_tensor(t, device = device, dtype = dtype)
-            for t in (from_low, from_high, to_low, to_high)
-        ]
+    ref = x if is_tensor(x) else from_low
+    from_low, from_high, to_low, to_high = (to_like(t, ref) for t in (from_low, from_high, to_low, to_high))
 
     norm = (x - from_low) / (from_high - from_low)
     return to_low + norm * (to_high - to_low)
@@ -127,7 +137,8 @@ class Deterministic(Distribution):
     def rsample(self, sample_shape = ()):
         return self.value.expand(*parse_sample_shape(sample_shape), *self.batch_shape)
 
-    sample = rsample
+    def sample(self, sample_shape = ()):
+        return self.rsample(sample_shape).detach()
 
     def log_prob(self, value: Tensor) -> Tensor:
         raise NotImplementedError('cannot evaluate log_prob for deterministic distribution (temperature = 0)')
@@ -170,8 +181,10 @@ class TransformedBeta(TransformedDistribution):
         self.eps = eps
         self.entropy_base_dist = entropy_base_dist
         self.detach_entropy_mean = detach_entropy_mean
-        self.log_scale = log_scale if exists(log_scale) else as_tensor(transform.scale).log()
-        self.unit_eps = unit_eps if exists(unit_eps) else eps / as_tensor(transform.scale)
+
+        scale = transform.scale
+        self.log_scale = log_scale if exists(log_scale) else (scale.log() if is_tensor(scale) else math.log(scale))
+        self.unit_eps = unit_eps if exists(unit_eps) else eps / scale
         super().__init__(base_dist, transform, validate_args = False)
 
     def sample(self, sample_shape = ()):
@@ -193,8 +206,8 @@ class TransformedBeta(TransformedDistribution):
         return self.transform.loc + self.transform.scale
 
     @property
-    def bounds(self) -> tuple[Tensor, Tensor]:
-        return self.low, self.high
+    def bounds(self) -> Bounds:
+        return Bounds(self.low, self.high)
 
     @property
     def scale(self) -> Tensor:
@@ -207,7 +220,7 @@ class TransformedBeta(TransformedDistribution):
     ) -> Tensor:
         # clamp past the affine inverse, as an action space clamp can be rounded back onto the bound at float32
 
-        unit_eps = self.unit_eps if not exists(eps) else eps / as_tensor(self.transform.scale)
+        unit_eps = self.unit_eps if not exists(eps) else eps / self.transform.scale
         unit_value = clamp_unit_interval(self.transform.inv(value), unit_eps)
 
         return self.base_dist.log_prob(unit_value) - self.log_scale
@@ -241,30 +254,41 @@ class TransformedBeta(TransformedDistribution):
         if exists(self.entropy_base_dist):
             return beta_entropy(self.entropy_base_dist)
 
-        base_dist = self.base_dist
-
         # detach the mean lazily, so only the concentration is regularized
 
         detach_mean = default(detach_mean, self.detach_entropy_mean)
-
-        if detach_mean and isinstance(base_dist, _Beta):
-            conc = base_dist.concentration1 + base_dist.concentration0
-            base_dist = to_beta(base_dist.mean.detach(), conc)
-
-        return beta_entropy(base_dist)
+        return beta_entropy(self.base_dist, detach_mean = detach_mean)
 
     def entropy(self, detach_mean: bool | None = None) -> Tensor:
         if isinstance(self.base_dist, Deterministic):
-            return torch.zeros_like(self.base_dist.value)
+            return self.base_dist.value.new_zeros(self.batch_shape)
 
         return self.base_entropy(detach_mean = detach_mean) + self.log_scale
 
 # within one module both dists share the affine bounds, so the jacobian cancels
 
+def same_affine_param(a, b) -> bool:
+    if a is b:
+        return True
+
+    a, b = as_tensor(a), as_tensor(b)
+    if a.shape != b.shape or a.device != b.device:
+        return False
+
+    if a.dtype != b.dtype:
+        if a.is_floating_point() and b.is_floating_point():
+            dtype = a.dtype if torch.finfo(a.dtype).eps >= torch.finfo(b.dtype).eps else b.dtype
+        else:
+            dtype = torch.promote_types(a.dtype, b.dtype)
+
+        a, b = a.to(dtype), b.to(dtype)
+
+    return torch.equal(a, b)
+
 @register_kl(TransformedBeta, TransformedBeta)
 def _kl_transformed_beta(p: TransformedBeta, q: TransformedBeta) -> Tensor:
-    same_loc = p.transform.loc is q.transform.loc or torch.equal(as_tensor(p.transform.loc), as_tensor(q.transform.loc))
-    same_scale = p.transform.scale is q.transform.scale or torch.equal(as_tensor(p.transform.scale), as_tensor(q.transform.scale))
+    same_loc = same_affine_param(p.transform.loc, q.transform.loc)
+    same_scale = same_affine_param(p.transform.scale, q.transform.scale)
 
     assert same_loc and same_scale, 'kl between transformed betas requires matching affine bounds'
 
@@ -303,6 +327,9 @@ class LeakyTanh(Module):
         assert 0. <= leak <= 1., f'leak factor must be between 0 and 1, got {leak}'
         self.leak = leak
 
+    def extra_repr(self) -> str:
+        return f'leak={self.leak}'
+
     def forward(self, x: Tensor) -> Tensor:
         return leaky_tanh(x, self.leak)
 
@@ -311,8 +338,8 @@ class LeakyTanh(Module):
 SQUASH_FNS = dict(
     tanh = torch.tanh,
     softsign = F.softsign,
-    algebraic = lambda x: x / (1. + x ** 2).sqrt(),
-    leaky_tanh = LeakyTanh()
+    algebraic = lambda x: x / torch.hypot(x, x.new_ones(())),
+    leaky_tanh = LeakyTanh
 )
 
 # positive functions for the concentration, each with its inverse for the raw offset
@@ -326,7 +353,8 @@ def inv_softplus(y: float) -> float:
     return math.log(math.expm1(y)) if y < 20. else y + math.log(-math.expm1(-y))
 
 def elu_plus_one(x: Tensor) -> Tensor:
-    return F.elu(x) + 1.
+    # exact elu(x) + 1 without catastrophic cancellation in exp(x) - 1 + 1 for negative x
+    return torch.where(x >= 0., x + 1., x.clamp(max = 0.).exp())
 
 def inv_elu_plus_one(y: float) -> float:
     # exact inverse of elu(x) + 1
@@ -342,8 +370,8 @@ POS_FNS = dict(
     elu = PosFn(elu_plus_one, inv_elu_plus_one, identity)
 )
 
-# penalty on the amount an action lands past the bounds - mse, or huber to keep pulling
-# a mean that has drifted far out in, where the mse gradient vanishes
+# penalty on the amount an action lands past the bounds - mse, or huber to cap
+# the gradient when a mean has drifted far out
 
 BOUNDS_LOSS_FNS = dict(
     mse = torch.square,
@@ -352,8 +380,11 @@ BOUNDS_LOSS_FNS = dict(
 
 # unit mean and concentration to the two beta concentrations
 
-def to_concentrations(unit_mean: Tensor, conc: Tensor) -> tuple[Tensor, Tensor]:
-    return unit_mean * conc, (1. - unit_mean) * conc
+def to_concentrations(unit_mean: Tensor, conc: Tensor | float) -> tuple[Tensor, Tensor]:
+    alpha = unit_mean * conc
+    beta = (1. - unit_mean) * conc
+    tiny = torch.finfo(alpha.dtype).tiny
+    return alpha.clamp(min = tiny), beta.clamp(min = tiny)
 
 def to_beta(unit_mean: Tensor, conc: Tensor) -> _Beta:
     return _Beta(*to_concentrations(unit_mean, conc), validate_args = False)
@@ -385,7 +416,8 @@ class Beta(Module):
         clamp_log_conc = None,
         squash_fn = 'leaky_tanh',
         param_with_alpha_beta = False,
-        overshoot: float | None = None
+        overshoot: float | None = None,
+        upcast_float32: bool = True
     ):
         super().__init__()
 
@@ -400,6 +432,8 @@ class Beta(Module):
         assert pos_fn in POS_FNS, f'pos_fn must be one of {tuple(POS_FNS.keys())}, got {pos_fn}'
         assert min_conc >= 0., f'min_conc must be non-negative, got {min_conc}'
         assert init_conc > min_conc, f'init_conc ({init_conc}) must be greater than min_conc ({min_conc})'
+        assert eps >= 0., f'eps must be non-negative, got {eps}'
+        assert not exists(overshoot) or overshoot >= 0., f'overshoot must be non-negative, got {overshoot}'
 
         if isinstance(squash_fn, str):
             assert squash_fn in SQUASH_FNS, f'squash_fn must be one of {tuple(SQUASH_FNS.keys())}'
@@ -416,6 +450,7 @@ class Beta(Module):
         self.min_conc = min_conc
         self.eps = eps
         self.param_with_alpha_beta = param_with_alpha_beta
+        self.upcast_float32 = upcast_float32
 
         # a float shorthand for unimodal sets the damping floor
 
@@ -424,6 +459,8 @@ class Beta(Module):
 
         self.unimodal = unimodal
         self.max_unimodal_floor = max_unimodal_floor if unimodal else None
+        assert not exists(self.max_unimodal_floor) or self.max_unimodal_floor >= 2., f'max_unimodal_floor must be at least 2, got {self.max_unimodal_floor}'
+
         self.detach_unimodal = detach_unimodal
         self.detach_entropy_mean = detach_entropy_mean
 
@@ -444,7 +481,6 @@ class Beta(Module):
 
         self.register_buffer('low', low, persistent = False)
         self.register_buffer('high', high, persistent = False)
-        self.register_buffer('loc', low, persistent = False)
         self.register_buffer('scale', scale, persistent = False)
 
         # scalar bounds use a python float for the fast clamp path, per-action bounds stay a buffer
@@ -467,27 +503,34 @@ class Beta(Module):
         self.raw_init_conc = POS_FNS[pos_fn].inv(delta_conc)
 
     @property
-    def range(self) -> tuple[Tensor, Tensor]:
+    def loc(self) -> Tensor:
+        return self.low
+
+    @property
+    def range(self) -> Bounds:
         return self.bounds
 
     @property
-    def bounds(self) -> tuple[Tensor, Tensor]:
-        return self.low, self.high
+    def bounds(self) -> Bounds:
+        return Bounds(self.low, self.high)
 
     def affine(self, ref: Tensor) -> AffineTransform:
         # loc and scale cast to the reference tensor's device and dtype
-        loc, scale = (as_tensor(t, device = ref.device, dtype = ref.dtype) for t in (self.loc, self.scale))
-        return AffineTransform(loc = loc, scale = scale)
+        return AffineTransform(loc = to_like(self.low, ref), scale = to_like(self.scale, ref))
 
     @property
     def clamp_log_conc(self) -> float | None:
         return self.clamp_exp[1] if exists(self.clamp_exp) else None
 
+    def maybe_upcast(self, t: Tensor) -> Tensor:
+        return t.float() if self.upcast_float32 and t.dtype in (torch.float16, torch.bfloat16) else t
+
     @property
     def target_entropy(self) -> Tensor:
         conc = max(self.init_conc + default(self.max_unimodal_floor, 0.), 2. + self.eps)
-        unit_mean = as_tensor((0.5, 1. / conc), device = self.log_scale.device, dtype = self.log_scale.dtype)
-        return beta_entropy(to_beta(unit_mean, conc)).mean() + self.log_scale
+        log_scale = self.maybe_upcast(self.log_scale)
+        unit_mean = to_like((0.5, 1. / conc), log_scale)
+        return beta_entropy(to_beta(unit_mean, conc)).mean() + log_scale
 
     # decorate env.step to auto-rescale and clip actions
 
@@ -554,17 +597,18 @@ class Beta(Module):
         params: Tensor,
         indexed = False
     ) -> Tensor:
+        params = self.maybe_upcast(params)
+
         if self.param_with_alpha_beta and not indexed:
-            alpha = self.concentration(params[..., 0], indexed = True)
-            beta = self.concentration(params[..., 1], indexed = True)
-            return alpha + beta
+            return self.concentration(params, indexed = True).sum(dim = -1)
 
         raw_conc = params if indexed else params[..., 1]
 
         pos_fn = POS_FNS[self.pos_fn]
         raw_conc = pos_fn.preclamp(raw_conc, self.clamp_exp)
 
-        return pos_fn.fn(raw_conc + self.raw_init_conc) + self.min_conc
+        conc = pos_fn.fn(raw_conc + self.raw_init_conc) + self.min_conc
+        return conc.clamp(min = torch.finfo(conc.dtype).tiny)
 
     # straight through the unimodal correction, detached by default so gradients still flow back to the raw params
 
@@ -601,6 +645,7 @@ class Beta(Module):
     ) -> Tensor:
         assert not self.param_with_alpha_beta, 'unit_mean is only defined for the mean_conc parameterization'
 
+        params = self.maybe_upcast(params)
         raw_mean = params if indexed else params[..., 0]
         return self.clamp_unit_mean((self.squash_fn(raw_mean) + 1.) / 2.)
 
@@ -608,9 +653,7 @@ class Beta(Module):
         if not self.param_with_alpha_beta:
             return self.unit_mean(params)
 
-        alpha = self.concentration(params[..., 0], indexed = True)
-        beta = self.concentration(params[..., 1], indexed = True)
-
+        alpha, beta = self.concentration(params, indexed = True).unbind(dim = -1)
         return self.clamp_unit_mean(alpha / (alpha + beta))
 
     # raw params to the unit mean and total concentration, one pathway per parameterization,
@@ -619,19 +662,23 @@ class Beta(Module):
     def to_transformed(
         self,
         params: Tensor,
-        temperature: float = 1.
+        temperature: float = 1.,
+        apply_unimodal: bool | None = None
     ) -> TransformedParams:
+        assert temperature > 0., f'temperature must be positive, got {temperature}'
+
         if self.param_with_alpha_beta:
-            alpha = self.concentration(params[..., 0], indexed = True)
-            beta = self.concentration(params[..., 1], indexed = True)
+            alpha, beta = self.concentration(params, indexed = True).unbind(dim = -1)
+            total = alpha + beta
 
-            unit_mean = self.clamp_unit_mean(alpha / (alpha + beta))
-            conc = (alpha + beta) / temperature
+            unit_mean = self.clamp_unit_mean(alpha / total)
+            conc = total / temperature
         else:
-            unit_mean = self.unit_mean(params)
-            conc = self.concentration(params[..., 1], indexed = True) / temperature
+            raw_mean, raw_conc = params.unbind(dim = -1)
+            unit_mean = self.unit_mean(raw_mean, indexed = True)
+            conc = self.concentration(raw_conc, indexed = True) / temperature
 
-        if self.unimodal:
+        if default(apply_unimodal, self.unimodal):
             unit_mean, conc = self.unimodal_concentrations(unit_mean, conc)
 
         return TransformedParams(unit_mean, conc)
@@ -647,26 +694,30 @@ class Beta(Module):
     def from_transformed(
         self,
         transformed: TransformedParams | tuple[Tensor, Tensor],
-        apply_unimodal = False
+        apply_unimodal = False,
+        detach_entropy_mean: bool | None = None
     ) -> Distribution:
         unit_mean, conc = transformed
-        unit_mean, conc = as_tensor(unit_mean), as_tensor(conc)
+
+        if not is_tensor(unit_mean):
+            unit_mean = to_like(unit_mean, conc) if is_tensor(conc) else as_tensor(unit_mean)
+
+        if not is_tensor(conc):
+            conc = to_like(conc, unit_mean)
+
+        unit_mean, conc = map(self.maybe_upcast, (unit_mean, conc))
 
         if apply_unimodal and self.unimodal:
             unit_mean, conc = self.unimodal_concentrations(unit_mean, conc)
         else:
             unit_mean = self.clamp_unit_mean(unit_mean)
 
-        transform = self.affine(unit_mean)
-        log_scale = self.log_scale.to(device = unit_mean.device, dtype = unit_mean.dtype)
-
-        base_dist = to_beta(unit_mean, conc)
         return TransformedBeta(
-            base_dist,
-            transform,
-            detach_entropy_mean = self.detach_entropy_mean,
+            to_beta(unit_mean, conc),
+            self.affine(unit_mean),
+            detach_entropy_mean = default(detach_entropy_mean, self.detach_entropy_mean),
             eps = self.eps,
-            log_scale = log_scale,
+            log_scale = to_like(self.log_scale, unit_mean),
             unit_eps = self.unit_eps
         )
 
@@ -675,6 +726,7 @@ class Beta(Module):
         action: Tensor,
         concentration: float = 1e3
     ) -> TransformedParams:
+        action = self.maybe_upcast(action)
         unit_mean = clamp_unit_interval(self.affine(action).inv(action), self.unit_eps)
         conc = torch.full_like(unit_mean, concentration)
 
@@ -688,6 +740,8 @@ class Beta(Module):
         if isinstance(params_or_dist, Distribution):
             return params_or_dist.mean
 
+        params_or_dist = self.maybe_upcast(params_or_dist)
+
         if indexed:
             unit_mean = self.unit_mean(params_or_dist, indexed = True)
         elif self.unimodal:
@@ -695,8 +749,7 @@ class Beta(Module):
         else:
             unit_mean = self.unit_mean_from_params(params_or_dist)
 
-        transform = self.affine(params_or_dist)
-        return transform.loc + unit_mean * transform.scale
+        return self.affine(params_or_dist)(unit_mean)
 
     def mode(
         self,
@@ -714,7 +767,12 @@ class Beta(Module):
         detach_mean: bool | None = None
     ) -> Tensor:
         dist = self.to_dist(params_or_dist, temperature = temperature)
-        entropy = dist.entropy(detach_mean = detach_mean) if isinstance(dist, TransformedBeta) else beta_entropy(dist)
+
+        if isinstance(dist, TransformedBeta):
+            entropy = dist.entropy(detach_mean = detach_mean)
+        else:
+            entropy = beta_entropy(dist, detach_mean = default(detach_mean, self.detach_entropy_mean))
+
         return entropy.sum(dim = -1) if sum_action_dim else entropy
 
     def kl_divergence(
@@ -746,7 +804,11 @@ class Beta(Module):
 
         assert not isinstance(base_dist, Deterministic), 'kl_uniform is not defined for a deterministic distribution (temperature = 0)'
 
-        kl = -dist.base_entropy(detach_mean = detach_mean) if isinstance(dist, TransformedBeta) else -beta_entropy(base_dist)
+        if isinstance(dist, TransformedBeta):
+            kl = -dist.base_entropy(detach_mean = detach_mean)
+        else:
+            kl = -beta_entropy(base_dist, detach_mean = default(detach_mean, self.detach_entropy_mean))
+
         return kl.sum(dim = -1) if sum_action_dim else kl
 
     prior_loss = kl_uniform
@@ -767,17 +829,19 @@ class Beta(Module):
 
         assert callable(loss_fn), 'loss_fn must be callable'
 
-        low, high = parse_bounds(bounds) if exists(bounds) else self.bounds
-        action = self.mean(params_or_dist)
-        low, high = (as_tensor(t, device = action.device, dtype = action.dtype) for t in (low, high))
+        action = self.maybe_upcast(self.mean(params_or_dist))
+        target_bounds = parse_bounds(bounds) if exists(bounds) else self.bounds
+        low, high = (to_like(t, action) for t in target_bounds)
 
-        # the action transform stretches by 1 + overshoot before it clips
+        # the action transform stretches around the policy bounds by 1 + overshoot before it clips
 
         if exists(self.overshoot):
-            center = (low + high) / 2.
+            self_low, self_high = (to_like(t, action) for t in self.bounds) if exists(bounds) else (low, high)
+            center = (self_low + self_high) / 2.
             action = center + (action - center) * (1. + self.overshoot)
 
-        loss = loss_fn((action - clamp(action, low, high)).abs())
+        excess = (action - action.clamp(min = low, max = high)).abs()
+        loss = loss_fn(excess)
 
         return loss.sum(dim = -1) if sum_action_dim else loss
 
@@ -790,15 +854,13 @@ class Beta(Module):
         temperature: float = 1.
     ) -> Tensor:
         dist = self.to_dist(params_or_dist, temperature)
+        action = self.maybe_upcast(action)
 
         if isinstance(dist, TransformedBeta):
             log_prob = dist.log_prob(action, eps = eps)
         else:
             eps = default(eps, self.eps)
-            low, high = [
-                as_tensor(b, device = action.device, dtype = action.dtype)
-                for b in self.bounds
-            ]
+            low, high = (to_like(b, action) for b in self.bounds)
             action = action.clamp(min = low + eps, max = high - eps)
             log_prob = dist.log_prob(action)
 
@@ -806,19 +868,19 @@ class Beta(Module):
 
     def sample(
         self,
-        params: Tensor,
+        params: Tensor | Distribution,
         sample_shape = (),
         temperature: float = 1.
     ) -> Tensor:
-        return self(params, temperature = temperature).sample(parse_sample_shape(sample_shape))
+        return self.to_dist(params, temperature = temperature).sample(parse_sample_shape(sample_shape))
 
     def rsample(
         self,
-        params: Tensor,
+        params: Tensor | Distribution,
         sample_shape = (),
         temperature: float = 1.
     ) -> Tensor:
-        return self(params, temperature = temperature).rsample(parse_sample_shape(sample_shape))
+        return self.to_dist(params, temperature = temperature).rsample(parse_sample_shape(sample_shape))
 
     def perturb_mean(
         self,
@@ -826,19 +888,31 @@ class Beta(Module):
         scale: float = 0.5,
         temperature: float = 1.,
         apply_unimodal: bool = False,
-        generator: torch.Generator | None = None
+        generator: torch.Generator | None = None,
+        detach_entropy_mean: bool | None = None
     ) -> Distribution:
         # rpo - perturb the mean with uniform noise, keeping the concentration fixed
 
         assert temperature > 0., 'cannot perturb a deterministic policy'
+        assert scale >= 0., f'scale must be non-negative, got {scale}'
 
-        unit_mean, conc = self.to_transformed(params, temperature = temperature)
+        # if re-applying unimodal after perturbing, defer it so the floor is not added twice
+
+        unit_mean, conc = self.to_transformed(
+            params,
+            temperature = temperature,
+            apply_unimodal = self.unimodal and not apply_unimodal
+        )
 
         if scale > 0.:
             noise = torch.empty_like(unit_mean).uniform_(-1., 1., generator = generator)
-            unit_mean = self.clamp_unit_mean(unit_mean + noise * scale / self.scale)
+            unit_mean = self.clamp_unit_mean(unit_mean + noise * scale / to_like(self.scale, unit_mean))
 
-        return self.from_transformed((unit_mean, conc), apply_unimodal = apply_unimodal)
+        return self.from_transformed(
+            (unit_mean, conc),
+            apply_unimodal = apply_unimodal,
+            detach_entropy_mean = detach_entropy_mean
+        )
 
     def forward(
         self,
@@ -850,30 +924,27 @@ class Beta(Module):
         assert temperature >= 0., f'temperature must be non-negative, got {temperature}'
         assert perturb_mean_scale >= 0., f'perturb_mean_scale must be non-negative, got {perturb_mean_scale}'
 
+        params = self.maybe_upcast(params)
+
         if perturb_mean_scale > 0.:
-            return self.perturb_mean(params, scale = perturb_mean_scale, temperature = temperature)
-
-        detach_entropy_mean = default(detach_entropy_mean, self.detach_entropy_mean)
-
-        transform = self.affine(params)
+            return self.perturb_mean(
+                params,
+                scale = perturb_mean_scale,
+                temperature = temperature,
+                detach_entropy_mean = detach_entropy_mean
+            )
 
         # deterministic greedy action when temperature is 0, where the concentration limit is infinite
         # and the unimodal correction vanishes
 
         if temperature == 0.:
             unit_mean = self.unit_mean_from_params(params)
-            return TransformedBeta(Deterministic(unit_mean), transform, log_scale = self.log_scale, unit_eps = self.unit_eps)
+            return TransformedBeta(
+                Deterministic(unit_mean),
+                self.affine(params),
+                log_scale = to_like(self.log_scale, params),
+                unit_eps = self.unit_eps
+            )
 
-        unit_mean, conc = self.concentrations(params, temperature = temperature)
-
-        base_dist = to_beta(unit_mean, conc)
-        log_scale = self.log_scale.to(device = params.device, dtype = params.dtype)
-
-        return TransformedBeta(
-            base_dist,
-            transform,
-            detach_entropy_mean = detach_entropy_mean,
-            eps = self.eps,
-            log_scale = log_scale,
-            unit_eps = self.unit_eps
-        )
+        transformed = self.to_transformed(params, temperature = temperature)
+        return self.from_transformed(transformed, detach_entropy_mean = detach_entropy_mean)
