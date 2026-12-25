@@ -1,6 +1,6 @@
 [project]
 name = "mean-conc-beta"
-version = "0.2.15"
+version = "0.2.16"
 description = "Beta distribution with mean / concentration parameterization, for bounded continuous action spaces in RL"
 authors = [
     { name = "Phil Wang", email = "lucidrains@gmail.com" }
@@ -41,7 +41,7 @@ test = [
     "numpy",
     "pytest",
     "tqdm",
-    "x-ppo"
+    "x-ppo>=0.1.7"
 ]
 
 [tool.pytest.ini_options]
