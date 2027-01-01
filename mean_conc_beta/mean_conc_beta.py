@@ -8,7 +8,6 @@ import torch
 import torch.nn.functional as F
 from numpy import ndarray
 from torch import Size, Tensor, as_tensor, is_tensor
-from torch.autograd import Function
 from torch.distributions import (
     AffineTransform,
     Beta as _Beta,
@@ -19,7 +18,7 @@ from torch.distributions import (
 from torch.distributions.kl import register_kl
 from torch.nn import Module
 
-from torch_einops_utils import kl_divergence
+from torch_einops_utils import directed_clamp, directed_tanh, kl_divergence
 
 from mean_conc_beta.kernels import (
     BOUNDS_HUBER,
@@ -45,9 +44,6 @@ def default(v, d):
 
 def identity(t, *args, **kwargs):
     return t
-
-def straight_through(x: Tensor, y: Tensor) -> Tensor:
-    return x + (y - x).detach()
 
 def parse_sample_shape(sample_shape) -> Size:
     return Size((sample_shape,) if isinstance(sample_shape, int) else sample_shape)
@@ -389,33 +385,13 @@ def _kl_transformed_beta(p: TransformedBeta, q: TransformedBeta) -> Tensor:
 # directed leaky tanh - exact tanh forward, backward floored at leak only when escaping
 # saturation (moving inward towards 0), keeping the vanishing gradient when pushing further in
 
-class DirectedLeakyTanh(Function):
-    @staticmethod
-    def forward(ctx, x: Tensor, leak: float = 0.01) -> Tensor:
-        ctx.leak = leak
-        out = x.tanh()
-        ctx.save_for_backward(out)
-        return out
-
-    @staticmethod
-    def backward(ctx, grad_output: Tensor):
-        out, = ctx.saved_tensors
-        sech2 = 1. - out.pow(2)
-
-        # leak is only applied when the gradient step pulls x back towards 0 (escaping saturation)
-        escaping = (grad_output * out) > 0.
-        leak_grad = sech2.clamp(min = ctx.leak)
-        grad = torch.where(escaping, leak_grad, sech2)
-
-        return grad_output * grad, None
-
 def leaky_tanh(x: Tensor, leak: float = 0.01, use_fused_kernel: bool | None = None) -> Tensor:
     assert 0. <= leak <= 1., f'leak factor must be between 0 and 1, got {leak}'
 
     if exists(kernels := resolve_kernels(use_fused_kernel, x)):
         return kernels.leaky_tanh(x, leak)
 
-    return DirectedLeakyTanh.apply(x, leak)
+    return directed_tanh(x, leak)
 
 class LeakyTanh(Module):
     def __init__(self, leak = 0.01, use_fused_kernel: bool | None = None):
@@ -749,11 +725,6 @@ class Beta(Module):
         conc = pos_fn.fn(raw_conc + self.raw_init_conc) + self.min_conc
         return conc.clamp(min = torch.finfo(conc.dtype).tiny)
 
-    # straight through the unimodal correction, detached by default so gradients still flow back to the raw params
-
-    def maybe_straight_through(self, x: Tensor, y: Tensor) -> Tensor:
-        return straight_through(x, y) if self.detach_unimodal else y
-
     def unimodal_concentrations(self, unit_mean: Tensor, conc: Tensor) -> tuple[Tensor, Tensor]:
         # raise the total concentration to preserve the mean, up to the damping floor
 
@@ -762,20 +733,22 @@ class Beta(Module):
         if exists(self.max_unimodal_floor):
             floor = floor.clamp(max = self.max_unimodal_floor)
 
-        conc = self.maybe_straight_through(conc, conc + floor)
+        conc = conc + (floor.detach() if self.detach_unimodal else floor)
 
         # nudge the mean just enough to keep both concentrations above one while preserving the total
 
         bound = ((1. + self.eps) / conc.clamp(min = 2.)).clamp(max = 0.5)
-        clamped = clamp_unit_interval(unit_mean, bound)
-        unit_mean = self.maybe_straight_through(unit_mean, clamped)
+        unit_mean = self.clamp_unit_mean(unit_mean, bound) if self.detach_unimodal else clamp_unit_interval(unit_mean, bound)
 
         return unit_mean, conc
 
-    # straight through the eps clamp, so a saturated mean keeps its gradient
+    # directed clamp onto (0, 1) - gradients escape the boundary without pushing deeper into it
 
-    def clamp_unit_mean(self, unit_mean: Tensor) -> Tensor:
-        return straight_through(unit_mean, clamp_unit_interval(unit_mean, self.unit_eps))
+    def clamp_unit_mean(self, unit_mean: Tensor, eps = None) -> Tensor:
+        eps = default(eps, self.unit_eps)
+        tiny = torch.finfo(unit_mean.dtype).tiny
+        eps = to_like(eps, unit_mean).clamp(min = tiny) if is_tensor(eps) else max(eps, tiny)
+        return directed_clamp(unit_mean, 0., 1., eps = eps)
 
     def unit_mean(
         self,

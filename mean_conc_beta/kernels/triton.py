@@ -164,6 +164,13 @@ if TRITON_AVAILABLE:
         return _clamp(x, lo, hi)
 
     @triton.jit
+    def _directed_clamp_unit_bwd(x, eps, grad, finfo_tiny, max_hi):
+        lo = _clamp(eps, finfo_tiny, 0.5)
+        hi = tl.minimum(1.0 - lo, max_hi)
+        blocked = ((x >= hi) & (grad < 0.0)) | ((x <= lo) & (grad > 0.0))
+        return tl.where(blocked, 0.0, grad)
+
+    @triton.jit
     def _load_bound(idx, mask, action_dim, buf_ptr, scalar_val, PER_ACTION: tl.constexpr):
         if PER_ACTION:
             return tl.load(buf_ptr + (idx % action_dim), mask = mask, other = scalar_val).to(tl.float32)
@@ -446,9 +453,6 @@ if TRITON_AVAILABLE:
         u_in, c_in, g_u_out, g_c_out, eps, max_floor, finfo_tiny, max_hi,
         HAS_MAX_FLOOR: tl.constexpr, DETACH_UNIMODAL: tl.constexpr
     ):
-        if DETACH_UNIMODAL:
-            return g_u_out, g_c_out
-
         m = tl.minimum(u_in, 1.0 - u_in)
         fl_raw = 1.0 / m
         if HAS_MAX_FLOOR:
@@ -462,6 +466,10 @@ if TRITON_AVAILABLE:
         c_cl = tl.maximum(c1, 2.0)
         bound_raw = (1.0 + eps) / c_cl
         bound = tl.minimum(bound_raw, 0.5)
+
+        if DETACH_UNIMODAL:
+            return _directed_clamp_unit_bwd(u_in, bound, g_u_out, finfo_tiny, max_hi), g_c_out
+
         lo = _clamp(bound, finfo_tiny, 0.5)
         hi_raw = 1.0 - lo
         hi = tl.minimum(hi_raw, max_hi)
@@ -516,15 +524,17 @@ if TRITON_AVAILABLE:
             a_raw = _eval_pos_fwd(r0, raw_init_conc, min_conc, clamp_lo, clamp_hi, finfo_tiny, POS_MODE, HAS_CLAMP)
             b_raw = _eval_pos_fwd(r1, raw_init_conc, min_conc, clamp_lo, clamp_hi, finfo_tiny, POS_MODE, HAS_CLAMP)
             tot = a_raw + b_raw
-            um = _clamp_unit(a_raw / tot, ueps, finfo_tiny, max_hi)
+            raw_um = a_raw / tot
+            um = _clamp_unit(raw_um, ueps, finfo_tiny, max_hi)
             conc = tot / temperature
         else:
             a_raw = tl.zeros(r0.shape, dtype = tl.float32)
             b_raw = tl.zeros(r0.shape, dtype = tl.float32)
             sq = _eval_squash_fwd(r0, SQUASH_MODE)
-            um = _clamp_unit((sq + 1.0) * 0.5, ueps, finfo_tiny, max_hi)
+            raw_um = (sq + 1.0) * 0.5
+            um = _clamp_unit(raw_um, ueps, finfo_tiny, max_hi)
             conc = _eval_pos_fwd(r1, raw_init_conc, min_conc, clamp_lo, clamp_hi, finfo_tiny, POS_MODE, HAS_CLAMP) / temperature
-        return um, conc, a_raw, b_raw
+        return raw_um, um, conc, a_raw, b_raw
 
     @triton.jit
     def _params_transform_fwd_kernel(
@@ -549,7 +559,7 @@ if TRITON_AVAILABLE:
         r1 = tl.load(params_ptr + 2 * offs + 1, mask = mask, other = 0.0).to(tl.float32)
         ueps = _load_bound(offs, mask, action_dim, ueps_ptr, ueps_s, PER_ACTION)
 
-        um, conc, _, _ = _decode_raw_params(
+        _, um, conc, _, _ = _decode_raw_params(
             r0, r1, ueps,
             raw_init_conc, min_conc, temperature, clamp_lo, clamp_hi, finfo_tiny, max_hi,
             SQUASH_MODE, POS_MODE, ALPHA_BETA, HAS_CLAMP
@@ -595,7 +605,7 @@ if TRITON_AVAILABLE:
         r1 = tl.load(params_ptr + 2 * offs + 1, mask = mask, other = 0.0).to(tl.float32)
         ueps = _load_bound(offs, mask, action_dim, ueps_ptr, ueps_s, PER_ACTION)
 
-        um0, c0, a_raw, b_raw = _decode_raw_params(
+        raw_um, um0, c0, a_raw, b_raw = _decode_raw_params(
             r0, r1, ueps,
             raw_init_conc, min_conc, temperature, clamp_lo, clamp_hi, finfo_tiny, max_hi,
             SQUASH_MODE, POS_MODE, ALPHA_BETA, HAS_CLAMP
@@ -625,6 +635,8 @@ if TRITON_AVAILABLE:
             g_um0, g_c0 = _unimodal_bwd(um0, c0, g_um1, g_c1, eps, max_floor, finfo_tiny, max_hi, HAS_MAX_FLOOR, DETACH_UNIMODAL)
         else:
             g_um0, g_c0 = g_um1, g_c1
+
+        g_um0 = _directed_clamp_unit_bwd(raw_um, ueps, g_um0, finfo_tiny, max_hi)
 
         if ALPHA_BETA:
             tot = a_raw + b_raw
@@ -703,6 +715,8 @@ if TRITON_AVAILABLE:
 
         if UNIMODAL:
             g_um0, g_c0 = _unimodal_bwd(um0, c0, g_um1, g_c1, eps, max_floor, finfo_tiny, max_hi, HAS_MAX_FLOOR, DETACH_UNIMODAL)
+        elif CLAMP_MEAN:
+            g_um0, g_c0 = _directed_clamp_unit_bwd(um0, ueps, g_um1, finfo_tiny, max_hi), g_c1
         else:
             g_um0, g_c0 = g_um1, g_c1
 

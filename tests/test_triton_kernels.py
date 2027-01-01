@@ -209,3 +209,33 @@ def test_triton_sample_rsample_stats_oob_and_inference_mode():
     p_g = p.clone().requires_grad_(True)
     beta_f(p_g).entropy().sum().backward()
     assert torch.isfinite(p_g.grad).all()
+
+@requires_triton
+@param('unimodal', (False, True))
+@param('sign', (-1., 1.))
+def test_triton_directed_clamp_boundary_parity(unimodal, sign):
+    dev = torch.device('cuda')
+    beta_f = Beta(unimodal = unimodal, eps = 1e-3, use_fused_kernel = True).to(dev)
+    beta_r = Beta(unimodal = unimodal, eps = 1e-3, use_fused_kernel = False).to(dev)
+
+    params = torch.tensor([[[15., 0.], [-15., 0.], [0.3, 0.], [15., 3.]]], device = dev)
+    assert_close_with_grad(lambda p: sign * beta_f.mean(p), lambda p: sign * beta_r.mean(p), (params,), atol = 5e-5, rtol = 5e-5)
+    assert_close_with_grad(
+        lambda p: tuple(sign * t for t in (beta_f(p).base_dist.concentration1, beta_f(p).base_dist.concentration0)),
+        lambda p: tuple(sign * t for t in (beta_r(p).base_dist.concentration1, beta_r(p).base_dist.concentration0)),
+        (params,), atol = 5e-5, rtol = 5e-5
+    )
+
+    um = torch.tensor([-0.2, 0., 1e-6, 0.5, 1. - 1e-6, 1., 1.2], device = dev)
+    conc = torch.full_like(um, 6.)
+    assert_close_with_grad(
+        lambda u, c: tuple(sign * t for t in (
+            beta_f.from_transformed((u, c), apply_unimodal = unimodal).base_dist.concentration1,
+            beta_f.from_transformed((u, c), apply_unimodal = unimodal).base_dist.concentration0,
+        )),
+        lambda u, c: tuple(sign * t for t in (
+            beta_r.from_transformed((u, c), apply_unimodal = unimodal).base_dist.concentration1,
+            beta_r.from_transformed((u, c), apply_unimodal = unimodal).base_dist.concentration0,
+        )),
+        (um, conc), atol = 5e-5, rtol = 5e-5
+    )

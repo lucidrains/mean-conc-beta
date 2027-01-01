@@ -1058,3 +1058,25 @@ def test_mps_cross_device():
 
     step = beta_cpu.to('mps').rescale_env_step(lambda a: a, target_range = [(-2., 2.), (-1., 1.), (-4., 4.)], clip = True)
     assert step(0.5).device.type == 'mps'
+
+# directed clamp on unit_mean and unimodal boundary: escape passes grad, deeper push is blocked
+
+@param('unimodal', [False, True])
+def test_directed_clamp_boundary(unimodal):
+    beta = Beta(unimodal = unimodal, eps = 1e-3, squash_fn = 'leaky_tanh')
+
+    # saturated above upper bound: pushing further up (loss = -mean) is blocked, pulling down (loss = +mean) escapes
+    for sign, expect_nonzero in ((-1., False), (1., True)):
+        raw_mean = tensor([10., -10.], requires_grad = True)
+        params = torch.stack([raw_mean, torch.zeros_like(raw_mean)], dim = -1)
+        loss = (sign * beta.mean(params) * tensor([1., -1.])).sum()
+        loss.backward()
+        if expect_nonzero:
+            assert (raw_mean.grad.abs() > 1e-4).all()
+        else:
+            assert torch.all(raw_mean.grad == 0.)
+
+    # eps = 0 still keeps unit_mean strictly inside (0, 1)
+    beta_zero_eps = Beta(eps = 0., unimodal = False)
+    u = beta_zero_eps.clamp_unit_mean(tensor([0., 1.]))
+    assert ((u > 0.) & (u < 1.)).all()

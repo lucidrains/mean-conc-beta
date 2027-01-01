@@ -131,6 +131,13 @@ inline float clamp_unit_f(float x, float eps, float finfo_tiny, float max_hi) {
     return clamp(x, lo, hi);
 }
 
+inline float directed_clamp_unit_bwd(float x, float eps, float grad, float finfo_tiny, float max_hi) {
+    float lo = clamp(eps, finfo_tiny, 0.5f);
+    float hi = min(1.0f - lo, max_hi);
+    bool blocked = (x >= hi && grad < 0.0f) || (x <= lo && grad > 0.0f);
+    return blocked ? 0.0f : grad;
+}
+
 inline float load_bound(ulong idx, ulong action_dim, uint flags, device const float* buf, float scalar_val) {
     return (flags & FLAG_PER_ACTION_BOUNDS) ? buf[idx % action_dim] : scalar_val;
 }
@@ -411,12 +418,6 @@ inline void unimodal_bwd(
     uint flags, float eps, float max_floor, float finfo_tiny, float max_hi,
     thread float& g_u_in, thread float& g_c_in
 ) {
-    if (flags & FLAG_DETACH_UNIMODAL) {
-        g_u_in = g_u_out;
-        g_c_in = g_c_out;
-        return;
-    }
-
     float m = min(u_in, 1.0f - u_in);
     float fl_raw = 1.0f / m;
     bool hit_max_fl = bool(flags & FLAG_HAS_MAX_FLOOR) && (fl_raw >= max_floor);
@@ -426,6 +427,13 @@ inline void unimodal_bwd(
     float c_cl = max(c1, 2.0f);
     float bound_raw = (1.0f + eps) / c_cl;
     float bound = min(bound_raw, 0.5f);
+
+    if (flags & FLAG_DETACH_UNIMODAL) {
+        g_u_in = directed_clamp_unit_bwd(u_in, bound, g_u_out, finfo_tiny, max_hi);
+        g_c_in = g_c_out;
+        return;
+    }
+
     float lo = clamp(bound, finfo_tiny, 0.5f);
     float hi_raw = 1.0f - lo;
     float hi = min(hi_raw, max_hi);
@@ -489,19 +497,21 @@ kernel void leaky_tanh_bwd(
 inline void decode_raw_params(
     float r0, float r1, float ueps, uint squash_mode, uint pos_mode, uint flags,
     float4 p0, float4 p1, float4 p2,
-    thread float& um, thread float& conc, thread float& a_raw, thread float& b_raw
+    thread float& raw_um, thread float& um, thread float& conc, thread float& a_raw, thread float& b_raw
 ) {
     if (flags & FLAG_ALPHA_BETA) {
         a_raw = eval_pos_fwd(r0, pos_mode, flags, p0.y, p0.z, p1.x, p1.y, p2.x);
         b_raw = eval_pos_fwd(r1, pos_mode, flags, p0.y, p0.z, p1.x, p1.y, p2.x);
         float tot = a_raw + b_raw;
-        um = clamp_unit_f(a_raw / tot, ueps, p2.x, p2.y);
+        raw_um = a_raw / tot;
+        um = clamp_unit_f(raw_um, ueps, p2.x, p2.y);
         conc = tot / p0.w;
     } else {
         a_raw = 0.0f;
         b_raw = 0.0f;
         float sq = eval_squash_fwd(r0, squash_mode);
-        um = clamp_unit_f((sq + 1.0f) * 0.5f, ueps, p2.x, p2.y);
+        raw_um = (sq + 1.0f) * 0.5f;
+        um = clamp_unit_f(raw_um, ueps, p2.x, p2.y);
         conc = eval_pos_fwd(r1, pos_mode, flags, p0.y, p0.z, p1.x, p1.y, p2.x) / p0.w;
     }
 }
@@ -534,8 +544,8 @@ kernel void params_transform_fwd(
     float r1 = params_buf[2u * i + 1u];
     float ueps = load_bound(i, action_dim, flags, ueps_buf, p3.x);
 
-    float um, conc, a_raw, b_raw;
-    decode_raw_params(r0, r1, ueps, squash_mode, pos_mode, flags, p0, p1, p2, um, conc, a_raw, b_raw);
+    float raw_um, um, conc, a_raw, b_raw;
+    decode_raw_params(r0, r1, ueps, squash_mode, pos_mode, flags, p0, p1, p2, raw_um, um, conc, a_raw, b_raw);
 
     if (flags & FLAG_UNIMODAL) {
         float u1, c1;
@@ -586,8 +596,8 @@ kernel void params_transform_bwd(
     float r1 = params_buf[2u * i + 1u];
     float ueps = load_bound(i, action_dim, flags, ueps_buf, p3.x);
 
-    float um0, c0, a_raw, b_raw;
-    decode_raw_params(r0, r1, ueps, squash_mode, pos_mode, flags, p0, p1, p2, um0, c0, a_raw, b_raw);
+    float raw_um, um0, c0, a_raw, b_raw;
+    decode_raw_params(r0, r1, ueps, squash_mode, pos_mode, flags, p0, p1, p2, raw_um, um0, c0, a_raw, b_raw);
 
     float um1 = um0, c1 = c0;
     if (flags & FLAG_UNIMODAL) {
@@ -617,7 +627,8 @@ kernel void params_transform_bwd(
         unimodal_bwd(um0, c0, g_um1, g_c1, flags, p1.z, p1.w, p2.x, p2.y, g_um0, g_c0);
     }
 
-    // straight-through through unit_eps clamp: d(um0)/d(raw_um) == 1
+    // directed clamp through unit_eps clamp
+    g_um0 = directed_clamp_unit_bwd(raw_um, ueps, g_um0, p2.x, p2.y);
     if (flags & FLAG_ALPHA_BETA) {
         float tot = a_raw + b_raw;
         float inv_tot2 = 1.0f / (tot * tot);
@@ -689,11 +700,12 @@ kernel void to_concentrations_bwd(
     float um0 = um_buf[i];
     float c0  = c_buf[i];
     float um1 = um0, c1 = c0;
+    float ueps = 0.0f;
 
     if (flags & FLAG_UNIMODAL) {
         unimodal_fwd(um0, c0, flags, p0.x, p0.y, p0.z, p0.w, um1, c1);
     } else if (flags & FLAG_CLAMP_MEAN) {
-        float ueps = load_bound(i, action_dim, flags, ueps_buf, p1.x);
+        ueps = load_bound(i, action_dim, flags, ueps_buf, p1.x);
         um1 = clamp_unit_f(um0, ueps, p0.z, p0.w);
     }
 
@@ -708,8 +720,9 @@ kernel void to_concentrations_bwd(
     float g_um0 = g_um1, g_c0 = g_c1;
     if (flags & FLAG_UNIMODAL) {
         unimodal_bwd(um0, c0, g_um1, g_c1, flags, p0.x, p0.y, p0.z, p0.w, g_um0, g_c0);
+    } else if (flags & FLAG_CLAMP_MEAN) {
+        g_um0 = directed_clamp_unit_bwd(um0, ueps, g_um1, p0.z, p0.w);
     }
-    // FLAG_CLAMP_MEAN is straight-through, so g_um0 == g_um1
 
     if (need_flags & BWD_NEED_0) gum_buf[i] = g_um0;
     if (need_flags & BWD_NEED_1) gc_buf[i]  = g_c0;
